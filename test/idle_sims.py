@@ -44,7 +44,23 @@ check("named in the report", idle[0]["name"] == "Impulse-agent" and idle[0]["upH
 check("a leased device is never touched, however long", all(x["udid"] != LEASED for x in idle))
 check("one running an app is in use", all(x["udid"] != BUSY for x in idle))
 check("a fresh boot is left to finish", all(x["udid"] != FRESH for x in idle))
-check("0 turns it off", hm.idle_unleased_sims(booted, set(), {}, hours=0) == [])
+check("0 turns it off", hm.idle_unleased_sims(booted, set(), {}, hours=0, stale_hours=0) == [])
+
+# 0.24.0: an app left open keeps it up only until STALE_SIM_HOURS (2026-12-09:
+# "Walk2gether-agent" 21h with its app open, nothing driving it).
+STALE = "8659C395-8CFF-4538-A105-7886BD363FB4"
+ps2 = ps + "\n" + "\n".join([
+    f"21:50:00 launchd_sim {D}/{STALE}/data/var/run/launchd_bootstrap.plist",
+    f"21:49:00 {D}/{STALE}/data/Containers/Bundle/Application/Y/Walk2Gether.app/Walk2Gether",
+    f"1-00:00:00 {D}/{LEASED}/data/Containers/Bundle/Application/Z/Impulse.app/Impulse",
+])
+b2 = hm._booted_sims(ps2)
+got = {x["udid"]: x["why"] for x in hm.idle_unleased_sims(b2, {LEASED}, {}, hours=6, stale_hours=12)}
+check("an app open past stale_hours is shut down, and says why", got.get(STALE) == "an app open but no lease")
+check("an app open under stale_hours is still in use", BUSY not in got)
+check("a leased one with an app is never touched", LEASED not in got)
+check("the idle one still goes, saying no app", got.get(IDLE) == "no app running")
+check("stale 0 keeps any app-open one", STALE not in {x["udid"] for x in hm.idle_unleased_sims(b2, set(), {}, hours=6, stale_hours=0)})
 check("etime forms", (hm._etime_s("35:12"), hm._etime_s("02:00:00"), hm._etime_s("1-00:00:01"), hm._etime_s("junk"))
       == (2112, 7200, 86401, None))
 

@@ -235,8 +235,16 @@ On 2026-10-20 "Impulse-agent" had sat on the Mac Studio for 32 hours,
 booted outside any lease by an app's pinned simulator name, holding two of
 its ten cores with no app installed. Leases stopped only what they created.
 
+**An open app holds it only so long (0.24.0).** An unleased simulator booted
+longer than `FBPORTS_STALE_SIM_HOURS` (default 12; `0` turns this off) is shut
+down even with an app running in it. On 2026-12-09 "Impulse-agent" (43 h) and
+"Walk2gether-agent" (21 h) sat on the Mac Studio with their apps left open and
+nothing driving them, two of its five simulator slots, so a Guided Review
+waited out its 150 s and failed on "5 of 5 in use" on a box that looked idle.
+A lease is never touched, however long.
+
 `status` reports what the sweep last saw and did: `idleSims {booted, unleased,
-shutDown[]}`. The CLI prints a `simulators:` line. Tested by
+afterHours, staleAfterHours, shutDown[]}`; each shut-down entry says `why`. The CLI prints a `simulators:` line. Tested by
 `python3 test/idle_sims.py`.
 
 ## The box's simulator budget holds for every caller (0.22.0)

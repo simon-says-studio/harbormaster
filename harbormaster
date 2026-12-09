@@ -274,6 +274,14 @@ SWEEP_INTERVAL = int(os.environ.get("FBPORTS_SWEEP_INTERVAL", "300"))
 # 2026-10-20: "Impulse-agent", booted outside any lease by an app's pinned
 # simulator name, held two of the Mac Studio's ten cores for 32 hours.
 IDLE_SIM_HOURS = float(os.environ.get("FBPORTS_IDLE_SIM_HOURS", "6"))
+# An app running in it does not keep an unleased simulator up for ever (0.24.0).
+# 2026-12-09, the Mac Studio: "Impulse-agent" (43h) and "Walk2gether-agent"
+# (21h), booted outside any lease with their apps left open and nothing driving
+# them, held two of the box's five simulator slots, so a Guided Review waited
+# 150 s and gave up on "5 of 5 in use" while the box looked idle. Past this
+# many hours an unleased one is shut down app or not; a lease is never touched.
+# 0 turns it off.
+STALE_SIM_HOURS = float(os.environ.get("FBPORTS_STALE_SIM_HOURS", "12"))
 
 # THE BOX'S SIMULATOR BUDGET (0.22.0). harbormaster makes every private
 # simulator on the box, so it is the one place a budget holds for EVERY caller —
@@ -796,17 +804,23 @@ def _booted_sims(ps_text):
     return out
 
 
-def idle_unleased_sims(booted, leased, names, hours=IDLE_SIM_HOURS):
-    """The booted simulators to shut down: no lease holds them, up longer than
-    `hours`, and no app running. Pure. `names` is {udid: name} (for the report)."""
-    if not hours or hours <= 0:
-        return []
+def idle_unleased_sims(booted, leased, names, hours=IDLE_SIM_HOURS, stale_hours=STALE_SIM_HOURS):
+    """The booted simulators to shut down: no lease holds them, and up longer
+    than `hours` with no app running, or longer than `stale_hours` whatever
+    runs in them. Pure. `names` is {udid: name} (for the report)."""
     out = []
     for udid, d in booted.items():
-        if udid in leased or d.get("app") or d.get("upS") is None:
+        if udid in leased or d.get("upS") is None:
             continue
-        if d["upS"] >= hours * 3600:
-            out.append({"udid": udid, "name": names.get(udid, ""), "upH": round(d["upS"] / 3600, 1)})
+        if d.get("app"):
+            if not stale_hours or stale_hours <= 0 or d["upS"] < stale_hours * 3600:
+                continue
+            why = "an app open but no lease"
+        else:
+            if not hours or hours <= 0 or d["upS"] < hours * 3600:
+                continue
+            why = "no app running"
+        out.append({"udid": udid, "name": names.get(udid, ""), "upH": round(d["upS"] / 3600, 1), "why": why})
     return out
 
 
@@ -1888,7 +1902,7 @@ class Broker:
         """Shut down booted simulators no lease holds that have sat idle past
         IDLE_SIM_HOURS. Shutdown only — the device and its data stay, and its
         owner boots it again. Recorded for status whatever it finds."""
-        if not IDLE_SIM_HOURS or IDLE_SIM_HOURS <= 0:
+        if (not IDLE_SIM_HOURS or IDLE_SIM_HOURS <= 0) and (not STALE_SIM_HOURS or STALE_SIM_HOURS <= 0):
             return
         try:
             r = subprocess.run(["ps", "-axo", "etime=,command="], capture_output=True, text=True, timeout=10)
@@ -1904,13 +1918,13 @@ class Broker:
                 subprocess.run(["xcrun", "simctl", "shutdown", s["udid"]], capture_output=True, text=True, timeout=60)
                 done.append(s)
                 print(f"idle sim {s['name'] or '?'} ({s['udid'][:8]}) shut down: no lease, "
-                      f"booted {s['upH']}h, no app running", flush=True)
+                      f"booted {s['upH']}h, {s['why']}", flush=True)
             except (subprocess.SubprocessError, OSError) as e:
                 print(f"idle sim {s['udid'][:8]}: shutdown failed: {e}", flush=True)
         unleased = [u for u in booted if u not in leased]
         prev = getattr(self, "_idle_sims", None) or {}
         self._idle_sims = {"at": time.time(), "booted": len(booted), "unleased": len(unleased),
-                           "afterHours": IDLE_SIM_HOURS,
+                           "afterHours": IDLE_SIM_HOURS, "staleAfterHours": STALE_SIM_HOURS,
                            "shutDown": (done + (prev.get("shutDown") or []))[:20]}
 
     def _sweep_companions(self, inv):

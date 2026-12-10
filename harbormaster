@@ -94,7 +94,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.24.0"
+VERSION = "0.25.0"
 
 # Overridable for tests / parallel installs; default is the shared user daemon.
 # The dir keeps the old "firebase-ports" name: pre-rename binaries still installed
@@ -1094,7 +1094,15 @@ class Broker:
             # even with a live owner). A BOOTED lease whose tracked owner is
             # verifiably alive is not orphaned — let owner-death/liveness
             # govern it instead of killing a healthy hour-old dev-env.
-            if l["kind"] == "reserved" or l.get("owner_pid") is None:
+            # Except a lease HELD BY ITS RUN (exec, reown): its owner is the
+            # run itself, verifiably alive here (owner death returned above),
+            # so the TTL would only kill a healthy run. It did: every
+            # `harbormaster exec` over an hour had its emulators SIGTERMed
+            # mid-suite (walk2gether's full iOS nightly, 2026-12-03..10,
+            # ~40 of 84 specs never ran). A hung run is its caller's to end
+            # (e.g. a CI job timeout); its death then frees the block at once.
+            held = l.get("held_by_run") and l.get("owner_pid") is not None
+            if (l["kind"] == "reserved" or l.get("owner_pid") is None) and not held:
                 return "ttl expired"
         if l["kind"] == "reserved":
             # Daemon-spawned process (--spawn): its pid IS the lease's liveness —
@@ -1519,7 +1527,8 @@ class Broker:
 
     def allocate(self, owner_pid, owner_start=None, ttl=DEFAULT_TTL, label=None,
                  metro=False, sim=False, sim_device=None, sim_runtime=None,
-                 spawn=None, spawn_cwd=None, android=False, client_gone=None):
+                 spawn=None, spawn_cwd=None, android=False, client_gone=None,
+                 held_by_run=False):
         lid = f"alloc:{uuid.uuid4().hex[:12]}"
         sim_name = lid.replace(":", "-") if sim else None
         booted = self._sim_reading() if sim else None
@@ -1548,6 +1557,11 @@ class Broker:
                    "label": label, "sim_udid": None, "sim_name": sim_name,
                    "sim_wanted": bool(sim),
                    "started": _now(), "expires": time.time() + ttl}
+            # Held by its run (exec): the owner's life is the lease's, so the
+            # TTL backstop does not apply while that owner is alive. Only
+            # meaningful with a tracked owner.
+            if held_by_run and owner_pid is not None:
+                rec["held_by_run"] = True
             if not sim and not spawn:
                 # Nothing slow to make: grant it here — unless the caller hung
                 # up while it waited for the lock.
@@ -2033,7 +2047,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                                   d.get("sim_device"), d.get("sim_runtime"),
                                                   d.get("spawn"), d.get("spawn_cwd"),
                                                   d.get("android", False),
-                                                  client_gone=self._client_gone))
+                                                  client_gone=self._client_gone,
+                                                  held_by_run=bool(d.get("held_by_run"))))
             if self.path == "/release":
                 return self._send(200, b.release(d.get("leaseId")))
             if self.path == "/release-owned":
@@ -2567,7 +2582,8 @@ def main():
             print("usage: harbormaster exec [--cwd DIR] [--only a,b] '<script>'", file=sys.stderr)
             sys.exit(1)
         me = os.getpid()                      # this process owns the reservation for the run
-        res = ok(_call("POST", "/allocate", {"owner_pid": me, "owner_start": _proc_start(me), "label": "exec"}), "exec")
+        res = ok(_call("POST", "/allocate", {"owner_pid": me, "owner_start": _proc_start(me), "label": "exec",
+                                        "held_by_run": True}), "exec")
         base, lid = res["base"], res["leaseId"]
         try:
             tmp = _write_injected_config(cwd, _block_ports(base), only)

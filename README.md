@@ -69,6 +69,8 @@ harbormaster status                    # everything the daemon has out
 harbormaster down --cwd ./my-app       # release this shell's lease early
 ```
 
+`allocate --name N` (0.26.0) is a NAMED block: the same block every time it asks and the block is free, and nobody else is handed it while the name lives (forgotten after 14 days unused, `FBPORTS_NAME_TTL`; at most 60, `FBPORTS_NAME_MAX`; `POST /forget {name}` drops one). The answer says `pinned: true` when it is the same block as last time.
+
 `--json` on `acquire`/`allocate` returns the ports/base as JSON for scripting.
 
 Version skew is self-healing: the daemon reports its version on `/health`, and a

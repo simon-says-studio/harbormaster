@@ -43,7 +43,7 @@ check("…and leaves no ledger behind", not hm.LEDGER.exists())
 
 # Two writers never share a temp file.
 hm2 = load(tempfile.mkdtemp())
-br = hm2.Broker.__new__(hm2.Broker); br.leases = {"a": {}}; br.draining = {}
+br = hm2.Broker.__new__(hm2.Broker); br.leases = {"a": {}}; br.draining = {}; br.names = {}
 br._save()
 left = [p.name for p in hm2.STATE_DIR.iterdir() if ".tmp" in p.name]
 check("a save leaves only the ledger (its temp is per-writer and renamed)", left == [] and hm2.LEDGER.exists())

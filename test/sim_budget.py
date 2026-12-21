@@ -52,6 +52,7 @@ check("case never splits a device", hm.sims_in_use({A.lower()}, {A}, {A}, 1) == 
 # -- the gate, under the broker's lock
 b = hm.Broker.__new__(hm.Broker)
 b.lock, b.leases, b.draining = hm.threading.RLock(), {}, {}
+b.names = {}
 hm._authored_sims = lambda: set()
 hm.SIM_BUDGET_FILE.write_text(json.dumps({"max": 3}))
 b.leases = {"alloc:1": {"sim_udid": A}, "alloc:2": {"sim_wanted": True, "sim_udid": None}}

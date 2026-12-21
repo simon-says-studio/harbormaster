@@ -34,6 +34,7 @@ hm._docker_published_ports = lambda: set()
 
 b = hm.Broker.__new__(hm.Broker)
 b.lock, b.leases, b.draining = hm.threading.RLock(), {}, {}
+b.names = {}
 
 check("the range is adb's: even consoles 5554..5584",
       (hm.ANDROID_CONSOLE_FIRST, hm.ANDROID_CONSOLE_LAST) == (5554, 5584))

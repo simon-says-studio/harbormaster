@@ -94,7 +94,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.25.0"
+VERSION = "0.26.0"
 
 # Overridable for tests / parallel installs; default is the shared user daemon.
 # The dir keeps the old "firebase-ports" name: pre-rename binaries still installed
@@ -131,6 +131,14 @@ BROKER_HOST, BROKER_PORT = "127.0.0.1", int(os.environ.get("FBPORTS_PORT", "4999
 POOL_BASE = int(os.environ.get("FBPORTS_POOL_BASE", "11000"))
 POOL_BLOCKS = int(os.environ.get("FBPORTS_POOL_BLOCKS", "200"))
 BLOCK = 20
+# NAMED BLOCKS (0.26.0): a caller that names what it is for (`allocate` with `name`)
+# gets the SAME block back every time it asks and the block is free, and nobody
+# else is handed it while the name lives — persistent ports for a thing that
+# restarts (an SSB review's private copy: its hostnames embed the port). A name
+# is forgotten when `forget` says so, when it sat unused NAME_TTL, or as the
+# oldest of more than NAME_MAX.
+NAME_TTL = int(os.environ.get("FBPORTS_NAME_TTL", str(14 * 86400)))
+NAME_MAX = int(os.environ.get("FBPORTS_NAME_MAX", "60"))
 # EVERY port an emulator suite can bind is on its block (0.15.0). firebase-tools
 # (15.28, controller.js) binds more than firebase.json declares, and for any
 # port it is not given it takes the default and, if that is held, probes upward
@@ -937,6 +945,7 @@ class Broker:
         # it finishes the block stays out of the pool — the teardown's port
         # sweep would kill whatever the next lease started on it.
         self.draining = {}
+        self.names = {}                   # name -> {"base": int, "used": epoch}
         self._load()
         self._reconcile()
         # _reconcile just swept; without this the reaper's throttle (epoch 0)
@@ -950,6 +959,7 @@ class Broker:
                 saved = json.loads(LEDGER.read_text())
                 self.leases = saved.get("leases", {})
                 self.draining = saved.get("draining", {})
+                self.names = saved.get("names", {})
             except (json.JSONDecodeError, OSError) as e:
                 # A silently-dropped ledger orphans every live suite/sim/port at
                 # once. Quarantine it loudly; the world sweep adopts the fallout.
@@ -970,7 +980,7 @@ class Broker:
         # it gone. cmd_serve's bind-first means only one broker writes; this
         # keeps any other writer from corrupting it.
         tmp = LEDGER.with_suffix(f".tmp-{os.getpid()}-{threading.get_ident()}")
-        tmp.write_text(json.dumps({"leases": self.leases, "draining": self.draining}, indent=2))
+        tmp.write_text(json.dumps({"leases": self.leases, "draining": self.draining, "names": self.names}, indent=2))
         tmp.replace(LEDGER)
 
     def _reconcile(self):
@@ -1153,8 +1163,49 @@ class Broker:
             return "ports down past grace"
         return None
 
+    def _block_free(self, base, used, published):
+        if base in used:
+            return False
+        if any(base + off in published for off in range(BLOCK)):
+            return False
+        return all(not _port_open(base + off) for off in range(BLOCK))
+
+    def _prune_names(self):
+        """Under self.lock: forget names unused for NAME_TTL, then the oldest past NAME_MAX."""
+        now = time.time()
+        for n in [n for n, r in self.names.items() if now - r.get("used", 0) > NAME_TTL]:
+            self.names.pop(n, None)
+        for n in sorted(self.names, key=lambda k: self.names[k].get("used", 0))[:max(0, len(self.names) - NAME_MAX)]:
+            self.names.pop(n, None)
+
+    def _named_block(self, name):
+        """Under self.lock: the block for `name` — its own when free, else a new
+        one that becomes its own. → (base, pinned) where pinned says it is the
+        same block as last time."""
+        self._prune_names()
+        used = {l["block"] for l in self._held() if l.get("block")}
+        published = _docker_published_ports()
+        rec = self.names.get(name)
+        if rec and self._block_free(rec["base"], used, published):
+            rec["used"] = time.time()
+            return rec["base"], True
+        base = self._free_block()
+        # Its block is only busy (leased right now): the name keeps it. Taken by
+        # something else (or never had one): the name moves to this one.
+        if not (rec and rec["base"] in used):
+            self.names[name] = {"base": base, "used": time.time()}
+        return base, False
+
+    def forget(self, name):
+        with self.lock:
+            gone = self.names.pop(name, None)
+            self._save()
+        return {"forgot": bool(gone)}
+
     def _free_block(self):
         used = {l["block"] for l in self._held() if l.get("block")}
+        # Another name's block is spoken for while its name lives (0.26.0).
+        used |= {r["base"] for r in self.names.values()}
         published = _docker_published_ports()
         for i in range(POOL_BLOCKS):
             base = POOL_BASE + i * BLOCK
@@ -1528,14 +1579,18 @@ class Broker:
     def allocate(self, owner_pid, owner_start=None, ttl=DEFAULT_TTL, label=None,
                  metro=False, sim=False, sim_device=None, sim_runtime=None,
                  spawn=None, spawn_cwd=None, android=False, client_gone=None,
-                 held_by_run=False):
+                 held_by_run=False, name=None):
         lid = f"alloc:{uuid.uuid4().hex[:12]}"
         sim_name = lid.replace(":", "-") if sim else None
         booted = self._sim_reading() if sim else None
         with self.lock:
             if sim:
                 self._sim_gate(booted)
-            base = self._free_block()
+            pinned = None
+            if name:
+                base, pinned = self._named_block(str(name)[:200])
+            else:
+                base = self._free_block()
             ports = {"base": base}
             # A reserved block can also carry the dev-env extras for callers that
             # boot their own emulators (or none at all): a Metro port and/or a
@@ -1572,7 +1627,7 @@ class Broker:
                 self._save()
                 print(f"leased {lid} ({label or 'no label'}): base {base}"
                       f"{' android ' + str(ports['android_console']) if android else ''}", flush=True)
-                return {"leaseId": lid, "base": base, "ports": ports}
+                return {"leaseId": lid, "base": base, "ports": ports, **({"pinned": pinned} if name else {})}
             # Hold the block (and the sim's name) while the slow part runs
             # outside the lock: the reaper reads a reserved lease with no pid
             # and a closed block as live until its owner or TTL says otherwise.
@@ -2048,7 +2103,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                                   d.get("spawn"), d.get("spawn_cwd"),
                                                   d.get("android", False),
                                                   client_gone=self._client_gone,
-                                                  held_by_run=bool(d.get("held_by_run"))))
+                                                  held_by_run=bool(d.get("held_by_run")), name=d.get("name")))
+            if self.path == "/forget":
+                return self._send(200, b.forget(d.get("name")))
             if self.path == "/release":
                 return self._send(200, b.release(d.get("leaseId")))
             if self.path == "/release-owned":
@@ -2543,7 +2600,8 @@ def main():
                                              "sim_runtime": opts.get("sim-runtime"),
                                              "spawn": spawn,
                                              "spawn_cwd": str(Path(opts["cwd"]).resolve()) if opts.get("cwd") else None,
-                                             "android": "android" in flags}),
+                                             "android": "android" in flags,
+                                             "name": opts.get("name")}),
                  "allocate")
         if fmt == "env":
             # Reserved block, nothing booted — emit only the dev-env extras (plus

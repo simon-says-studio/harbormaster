@@ -31,7 +31,7 @@ def broker():
     b = hm.Broker.__new__(hm.Broker)
     b.lock = threading.RLock()
     b._save = lambda: None
-    b.leases, b.draining = {}, {}
+    b.leases, b.draining = {}, {}; b.names = {}
     b._swept = b._sims_checked = time.time()
     b._record_trees = lambda: None
     b._sweep_world = lambda apply: []

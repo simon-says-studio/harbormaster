@@ -94,7 +94,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.25.0"
+VERSION = "0.25.1"
 
 # Overridable for tests / parallel installs; default is the shared user daemon.
 # The dir keeps the old "firebase-ports" name: pre-rename binaries still installed
@@ -786,8 +786,11 @@ def _booted_sims(ps_text):
     """{udid: {"upS": seconds its launchd_sim has run, "app": an app is running}}
     for every booted simulator, read off one `ps -axo etime=,command=` listing.
     A device's launchd_sim is its boot; a process under its
-    data/Containers/Bundle/Application is an app running in it."""
-    out = {}
+    data/Containers/Bundle/Application is an app running in it. A device with
+    no launchd_sim is NOT booted, whatever else names it: when a simulator is
+    killed its apps are handed to launchd and run on, and counting those held
+    a box at "5 of 5 in use" with one simulator up (2026-12-25)."""
+    out, up_now = {}, set()
     for line in ps_text.splitlines():
         etime, _, cmd = line.strip().partition(" ")
         m = _DEVICE_RE.search(cmd)
@@ -796,12 +799,13 @@ def _booted_sims(ps_text):
         udid = m.group(1).upper()
         d = out.setdefault(udid, {"upS": None, "app": False})
         if "launchd_sim" in cmd.split(" ", 1)[0]:
+            up_now.add(udid)
             up = _etime_s(etime)
             if up is not None:
                 d["upS"] = max(d["upS"] or 0, up)
         if "/data/Containers/Bundle/Application/" in cmd:
             d["app"] = True
-    return out
+    return {u: d for u, d in out.items() if u in up_now}
 
 
 def idle_unleased_sims(booted, leased, names, hours=IDLE_SIM_HOURS, stale_hours=STALE_SIM_HOURS):

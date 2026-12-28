@@ -121,6 +121,11 @@ before it was caught (2026-07-29). Teardown in v0.7 is therefore layered:
 3. **Port sweep**: anything still LISTENing on any port of the lease's block is
    killed (TERM → KILL). The block *is* the lease — this catches detached JVMs,
    the caller's own Metro on the leased port, and anything else that squatted.
+   Spared, and named in the log (v0.25.2, `_not_ours`): a listener that was
+   running before the lease, or that also serves ports outside the block
+   (ephemeral ones do not count). On a Mac colima's one ssh master listens on
+   every published container port and carries docker.sock; killing it with one
+   dead lease's block took Docker from the whole box (2026-12-24).
 4. Verify the block's ports are actually free, and log every action taken —
    a teardown that leaves a listener behind says so instead of pretending.
 

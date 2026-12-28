@@ -94,7 +94,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.25.1"
+VERSION = "0.25.2"
 
 # Overridable for tests / parallel installs; default is the shared user daemon.
 # The dir keeps the old "firebase-ports" name: pre-rename binaries still installed
@@ -905,6 +905,62 @@ def _listeners():
     return out
 
 
+def _ephemeral_floor():
+    """The first port the kernel hands out for listen(0). A port at or above it
+    says nothing about who a listener serves: the Firestore JVM opens some."""
+    try:
+        return int(Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 49152                             # macOS, and the IANA range
+
+
+def _started_at(pid):
+    """When a process started, in epoch seconds; None when it cannot be read.
+    From etime, not lstart: lstart is written in the box's locale."""
+    up = _etime_s(_proc_field(pid, "etime="))
+    return None if up is None else time.time() - up
+
+
+def _not_ours(pid, cmdline, authored, lease=None):
+    """Why a sweep must leave this listener alone, or None when it may end it.
+    The ONE test for both sweeps.
+
+    Shown to be ours: its cmdline names the .firebase.brokered-* config only
+    harbormaster writes, or it is in a recorded tree (`authored`, start time
+    re-checked, so a recycled pid never matches).
+
+    With no `lease` (the world sweep) nothing else counts. A teardown also ends
+    what its caller booted on the block, which nothing recorded, so there
+    `lease` is (ports covered, _listeners(), granted at) and a listener is
+    spared only when it cannot be this lease's server:
+
+    - it was running before the block was granted (the block was closed then);
+    - it also serves ports outside the block. Ephemeral ports do not count.
+
+    Both describe a SHARED forwarder. On a Mac every port a container publishes
+    is listened on by colima's one ssh master, which carries docker.sock too:
+    killing it for one dead lease took Docker from the whole box, 11 times in
+    two days (2026-12-24)."""
+    if ".firebase.brokered-" in cmdline:
+        return None
+    start = authored.get(pid)
+    if start and _proc_start(pid) == start:
+        return None
+    if lease is None:
+        return "not provably ours"
+    covered, listening, granted = lease
+    began = _started_at(pid)
+    if granted is not None and began is not None and began < granted - 2:
+        return "it was running before this lease"
+    pool = range(POOL_BASE, POOL_BASE + POOL_BLOCKS * BLOCK)
+    floor = _ephemeral_floor()
+    outside = sorted(p for p, pids in listening.items()
+                     if pid in pids and p not in covered and (p < floor or p in pool))
+    if outside:
+        return f"it also serves {outside[:6]}, outside this block"
+    return None
+
+
 def _kill_wave(pids, wait=5.0):
     """SIGTERM the pids, wait, SIGKILL survivors. Returns the pids signalled.
     Never signals ourselves or anything system-side (pid <= 1)."""
@@ -1275,7 +1331,8 @@ class Broker:
         enough: firebase-tools detaches its JVMs and functions workers into
         their own groups (killpg can't reach them), and the caller's Metro on
         the leased port was never ours at all. The port block IS the lease, so
-        after the group kill anything still LISTENing on the block dies too,
+        after the group kill anything still LISTENing on the block dies too —
+        except a process that serves more than this lease (_not_ours) —
         and the block is re-checked before we forget the lease. Never pkill —
         every kill here is by recorded pid or by a port the lease owns."""
         lid = rec.get("leaseId") or "?"
@@ -1356,9 +1413,22 @@ class Broker:
         if ports:
             listening = _listeners()
             squatters = {p for port in ports for p in listening.get(port, ())}
-            killed = _kill_wave(squatters)
+            try:
+                granted = datetime.fromisoformat(rec["started"]).timestamp()
+            except (KeyError, TypeError, ValueError):
+                granted = None                   # an old record: the ports still tell
+            authored = {int(p): start for p, start in tree.items()}
+            spared = {}
+            for p in squatters:
+                cmd = _proc_field(p, "command=")[:200]
+                why = _not_ours(p, cmd, authored, (ports, listening, granted))
+                if why:
+                    spared[p] = f"pid {p} ({why}) — {cmd}"
+            killed = _kill_wave(squatters - set(spared))
             if killed:
                 actions.append(f"port sweep killed {killed}")
+            if spared:
+                actions.append("port sweep left alone: " + ", ".join(spared[p] for p in sorted(spared)))
             still = sorted(port for port, pids in _listeners().items()
                            if port in ports and pids)
             if still:
@@ -1825,10 +1895,7 @@ class Broker:
         authored = held["authored"]
 
         def _attributed(pid, cmdline=""):
-            if ".firebase.brokered-" in cmdline:
-                return True
-            start = authored.get(pid)
-            return bool(start) and _proc_start(pid) == start
+            return _not_ours(pid, cmdline, authored) is None
 
         leased_ports = held["ports"]
         pool_end = POOL_BASE + POOL_BLOCKS * BLOCK

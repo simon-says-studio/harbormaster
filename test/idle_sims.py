@@ -64,4 +64,13 @@ check("stale 0 keeps any app-open one", STALE not in {x["udid"] for x in hm.idle
 check("etime forms", (hm._etime_s("35:12"), hm._etime_s("02:00:00"), hm._etime_s("1-00:00:01"), hm._etime_s("junk"))
       == (2112, 7200, 86401, None))
 
+# 2026-12-25, the Mac Studio: a simulator killed with its launchd_sim leaves its
+# apps running under launchd. The broker answered "5 of 5 in use" for 30 minutes
+# at a time while SSB counted one simulator up; 1,117 leftovers were reaped after.
+DEAD = "DAED04D5-19C5-4394-9FCF-96EA5AFAEC73"
+b3 = hm._booted_sims(ps + f"\n03:00:00 {D}/{DEAD}/data/Containers/Bundle/Application/Q/Mobile.app/Mobile"
+                        + f"\n00:07 /usr/bin/simctl bootstatus {D}/{DEAD}/x")
+check("a dead simulator's leftover app is not a booted simulator", DEAD not in b3)
+check("and takes no place in the budget", hm.sims_in_use(b3, set(), set(), 0) == 4)
+
 sys.exit(1 if failed else 0)
